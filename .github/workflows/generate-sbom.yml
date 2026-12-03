@@ -1,0 +1,134 @@
+# This reusable workflow generates a CycloneDX SBOM for your repository
+# with Syft and uploads it to our Dependency-Track instance.
+#
+# The Dependency-Track credentials are organisation-wide secrets so
+# don't need to be set in individual repositories.
+#
+# Pass in the following information:
+#  - project-name (required input): the Dependency-Track project to
+#    upload to. The project is created on first upload if it does not
+#    exist.
+#  - project-version (optional input): the Dependency-Track project
+#    version. Defaults to 'main'.
+#  - project-type (required input): the type of project. Only 'ruby' is
+#    supported at the moment.
+#
+# For Ruby projects the Ruby version is read from your Gemfile and
+# installed so that Syft records an entry for ruby itself.
+#
+# Example calling workflow:
+#
+#   name: Generate SBOM
+#   on:
+#     push:
+#       branches: [main]
+#
+#   jobs:
+#     upload-sbom:
+#       uses: RaspberryPiFoundation/github-tooling/.github/workflows/generate-sbom.yml@main
+#       with:
+#         project-name: Editor Dashboard
+#         project-type: ruby
+#       secrets:
+#         DEPENDENCY_TRACK_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
+#         DEPENDENCY_TRACK_CF_ACCESS_CLIENT_ID: ${{ secrets.DEPENDENCY_TRACK_CF_ACCESS_CLIENT_ID }}
+#         DEPENDENCY_TRACK_CF_ACCESS_CLIENT_SECRET: ${{ secrets.DEPENDENCY_TRACK_CF_ACCESS_CLIENT_SECRET }}
+
+name: Generate SBOM
+
+on:
+  workflow_call:
+    inputs:
+      project-name:
+        description: "The Dependency-Track project to upload the SBOM to."
+        required: true
+        type: string
+      project-version:
+        description: "The Dependency-Track project version to upload the SBOM to."
+        required: false
+        type: string
+        default: main
+      project-type:
+        description: "The language ecosystem of the repository. Only 'ruby' is supported."
+        required: true
+        type: string
+    secrets:
+      DEPENDENCY_TRACK_API_KEY:
+        description: "API key for Dependency-Track, needing BOM_UPLOAD and PROJECT_CREATION_UPLOAD."
+        required: true
+      DEPENDENCY_TRACK_CF_ACCESS_CLIENT_ID:
+        description: "Cloudflare Access service token ID for reaching Dependency-Track."
+        required: true
+      DEPENDENCY_TRACK_CF_ACCESS_CLIENT_SECRET:
+        description: "Cloudflare Access service token secret for reaching Dependency-Track."
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  generate-and-upload-sbom:
+    name: Generate and upload SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the project type is supported
+        env:
+          PROJECT_TYPE: ${{ inputs.project-type }}
+        run: |
+          [ "$PROJECT_TYPE" = "ruby" ] \
+            || { echo "::error::Unsupported project-type '${PROJECT_TYPE}'. Only 'ruby' is supported."; exit 1; }
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Determine Ruby version from Gemfile
+        id: ruby
+        run: |
+          RUBY_VERSION="$(bundle platform --ruby | sed -E 's/^ruby ([0-9.]+).*/\1/')"
+          echo "version=${RUBY_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Ruby
+        id: install-ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ steps.ruby.outputs.version }}
+
+      - name: Stage Ruby runtime where Syft will scan it
+        env:
+          RUBY_PREFIX: ${{ steps.install-ruby.outputs.ruby-prefix }}
+        run: |
+          mkdir -p .sbom-ruby
+          cp "$RUBY_PREFIX"/bin/ruby "$RUBY_PREFIX"/lib/libruby.so* .sbom-ruby/
+
+      - name: Generate CycloneDX SBOM with Syft
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom.cyclonedx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Verify the Ruby runtime was catalogued
+        run: |
+          jq -e '[.components[] | select(.name == "ruby")] | length > 0' sbom.cyclonedx.json > /dev/null \
+            || { echo "::error::Ruby runtime is missing from the SBOM"; exit 1; }
+
+      - name: Upload SBOM to Dependency-Track
+        env:
+          DEPENDENCY_TRACK_URL: ${{ vars.DEPENDENCY_TRACK_URL }}
+          DEPENDENCY_TRACK_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
+          DEPENDENCY_TRACK_CF_ACCESS_CLIENT_ID: ${{ secrets.DEPENDENCY_TRACK_CF_ACCESS_CLIENT_ID }}
+          DEPENDENCY_TRACK_CF_ACCESS_CLIENT_SECRET: ${{ secrets.DEPENDENCY_TRACK_CF_ACCESS_CLIENT_SECRET }}
+          PROJECT_NAME: ${{ inputs.project-name }}
+          PROJECT_VERSION: ${{ inputs.project-version }}
+        run: |
+          curl --silent --show-error --fail-with-body \
+            --request POST "${DEPENDENCY_TRACK_URL}/api/v1/bom" \
+            --header "X-Api-Key: ${DEPENDENCY_TRACK_API_KEY}" \
+            --header "CF-Access-Client-Id: ${DEPENDENCY_TRACK_CF_ACCESS_CLIENT_ID}" \
+            --header "CF-Access-Client-Secret: ${DEPENDENCY_TRACK_CF_ACCESS_CLIENT_SECRET}" \
+            --form "projectName=${PROJECT_NAME}" \
+            --form "projectVersion=${PROJECT_VERSION}" \
+            --form "autoCreate=true" \
+            --form "bom=@sbom.cyclonedx.json"
