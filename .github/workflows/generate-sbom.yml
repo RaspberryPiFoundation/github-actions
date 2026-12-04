@@ -10,11 +10,11 @@
 #    exist.
 #  - project-version (optional input): the Dependency-Track project
 #    version. Defaults to 'main'.
-#  - project-type (required input): the type of project. Only 'ruby' is
-#    supported at the moment.
+#  - project-type (required input): the type of project. Either 'ruby'
+#    or 'node'.
 #
-# For Ruby projects the Ruby version is read from your Gemfile and
-# installed so that Syft records an entry for ruby itself.
+# This workflow has been designed for Ruby and Node projects and will
+# report the language runtime and packages from the languages ecosystem.
 #
 # Example calling workflow:
 #
@@ -49,7 +49,7 @@ on:
         type: string
         default: main
       project-type:
-        description: "The language ecosystem of the repository. Only 'ruby' is supported."
+        description: "The language ecosystem of the repository. Either 'ruby' or 'node'."
         required: true
         type: string
     secrets:
@@ -75,30 +75,52 @@ jobs:
         env:
           PROJECT_TYPE: ${{ inputs.project-type }}
         run: |
-          [ "$PROJECT_TYPE" = "ruby" ] \
-            || { echo "::error::Unsupported project-type '${PROJECT_TYPE}'. Only 'ruby' is supported."; exit 1; }
+          [ "$PROJECT_TYPE" = "ruby" ] || [ "$PROJECT_TYPE" = "node" ] \
+            || { echo "::error::Unsupported project-type '${PROJECT_TYPE}'. Use 'ruby' or 'node'."; exit 1; }
 
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Determine Ruby version from Gemfile
+        if: inputs.project-type == 'ruby'
         id: ruby
         run: |
           RUBY_VERSION="$(bundle platform --ruby | sed -E 's/^ruby ([0-9.]+).*/\1/')"
           echo "version=${RUBY_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Install Ruby
+        if: inputs.project-type == 'ruby'
         id: install-ruby
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ steps.ruby.outputs.version }}
 
       - name: Stage Ruby runtime where Syft will scan it
+        if: inputs.project-type == 'ruby'
         env:
           RUBY_PREFIX: ${{ steps.install-ruby.outputs.ruby-prefix }}
         run: |
           mkdir -p .sbom-ruby
           cp "$RUBY_PREFIX"/bin/ruby "$RUBY_PREFIX"/lib/libruby.so* .sbom-ruby/
+
+      - name: Check package.json specifies a Node version
+        if: inputs.project-type == 'node'
+        run: |
+          jq -e '.engines.node' package.json > /dev/null \
+            || { echo "::error::package.json does not specify engines.node"; exit 1; }
+
+      - name: Install Node
+        if: inputs.project-type == 'node'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          check-latest: true
+
+      - name: Stage Node runtime where Syft will scan it
+        if: inputs.project-type == 'node'
+        run: |
+          mkdir -p .sbom-node
+          cp "$(command -v node)" .sbom-node/
 
       - name: Generate CycloneDX SBOM with Syft
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -109,10 +131,12 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
-      - name: Verify the Ruby runtime was catalogued
+      - name: Verify the language runtime was catalogued
+        env:
+          RUNTIME_NAME: ${{ inputs.project-type }}
         run: |
-          jq -e '[.components[] | select(.name == "ruby")] | length > 0' sbom.cyclonedx.json > /dev/null \
-            || { echo "::error::Ruby runtime is missing from the SBOM"; exit 1; }
+          jq -e --arg name "$RUNTIME_NAME" '[.components[] | select(.name == $name)] | length > 0' sbom.cyclonedx.json > /dev/null \
+            || { echo "::error::The ${RUNTIME_NAME} runtime is missing from the SBOM"; exit 1; }
 
       - name: Upload SBOM to Dependency-Track
         env:
