@@ -147,7 +147,8 @@ jobs:
           PROJECT_NAME: ${{ inputs.project-name }}
           PROJECT_VERSION: ${{ inputs.project-version }}
         run: |
-          curl --silent --show-error --fail-with-body \
+          HTTP_STATUS="$(curl --silent --show-error \
+            --output upload-response.txt --write-out '%{http_code}' \
             --request POST "${DEPENDENCY_TRACK_URL}/api/v1/bom" \
             --header "X-Api-Key: ${DEPENDENCY_TRACK_API_KEY}" \
             --header "CF-Access-Client-Id: ${DEPENDENCY_TRACK_CF_ACCESS_CLIENT_ID}" \
@@ -155,4 +156,7 @@ jobs:
             --form "projectName=${PROJECT_NAME}" \
             --form "projectVersion=${PROJECT_VERSION}" \
             --form "autoCreate=true" \
-            --form "bom=@sbom.cyclonedx.json"
+            --form "bom=@sbom.cyclonedx.json")"
+          cat upload-response.txt
+          [[ "$HTTP_STATUS" == 2* ]] \
+            || { echo "::error::Dependency-Track upload failed with HTTP status ${HTTP_STATUS}"; exit 1; }
